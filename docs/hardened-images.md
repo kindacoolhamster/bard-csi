@@ -70,6 +70,7 @@ your classes actually name. The grow tools pair with them: a base carrying
 | --- | --- |
 | **core** | *(none — static binary only)* |
 | **localpath** | `python3`, `mount`, `umount`, `findmnt` |
+| **btrfs** | `btrfs` (btrfs-progs) for subvolumes and quotas; the node uses mount syscalls directly |
 | **nfs** | `mount.nfs` (nfs-utils), `mount`, `umount`, `findmnt`, `cp`, and `tar` + `gzip` (snapshots are gzipped tarballs) |
 | **lvm** | `lvcreate`/`lvremove`/`lvextend`/`lvchange`/`lvs`/`vgs` (lvm2), `mkfs.<fstype>`, `mount`, `umount`, `findmnt`, `blkid`; **expand also needs** `resize2fs`/`xfs_growfs`/`btrfs`; **`NodeReclaimSpace`** `fstrim`; **thin pools** `thin_check`/`thin_repair` (thin-provisioning-tools) |
 | **iscsi** | *Controller:* `targetcli` (targetcli-fb) plus the lvm2 set above — a `management: targetd` instance needs **neither**, since it drives a remote LIO host over JSON-RPC. *Node:* `iscsiadm` (open-iscsi), `chroot` (to run `iscsiadm` against the host's iscsid — see `--iscsiadm-chroot`), `multipath`/`multipathd`/`dmsetup` (multipath-tools; only for a `portals` instance), `mkfs.<fstype>`, `mount`, `umount`, `findmnt`, `blkid`, `blockdev`, `resize2fs`/`xfs_growfs`/`btrfs`, `fstrim`. **Thin pools** need `thin_check`/`thin_repair` |

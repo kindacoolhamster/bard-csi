@@ -77,6 +77,9 @@ type explicitly. Raw block and multi-node modes are unsupported.
 - Each writable subvolume has a referenced-byte qgroup limit, not a space
   reservation. Snapshots share extents; free space and `df` reflect the
   backing filesystem, not a PVC's limit. Expansion raises the limit in place.
+- The controller takes one lock per storage root for creates, deletes and
+  expansion. Overlapping operations can return a temporary lock error and
+  take longer while the CSI sidecars retry.
 - Snapshots are native, read-only and crash-consistent. Quiesce applications
   for application consistency. Restores and PVC clones are writable snapshots
   with at least the source capacity. Nested subvolumes are not snapshotted
