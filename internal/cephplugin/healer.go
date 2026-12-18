@@ -39,7 +39,7 @@ func (b *Backend) Heal(ctx context.Context) {
 	}
 	var nbd []recAt
 	for _, e := range entries {
-		if e.IsDir() {
+		if !isDeviceRecordName(e.Name()) {
 			continue
 		}
 		path := filepath.Join(b.stateDir, e.Name())

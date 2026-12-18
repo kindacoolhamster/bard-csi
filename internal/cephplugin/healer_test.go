@@ -3,6 +3,7 @@ package cephplugin
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -105,5 +106,29 @@ func TestHealNoNBDRecordsIsNoOp(t *testing.T) {
 		if c[0] == "rbd-nbd" {
 			t.Fatalf("krbd-only node must not invoke rbd-nbd, got %v", c)
 		}
+	}
+}
+
+func TestHealIgnoresPendingOwnership(t *testing.T) {
+	state := t.TempDir()
+	run := &healRunner{held: map[string]bool{"/dev/nbd7": true}}
+	b := New(map[string]ClusterConfig{"east": {Pool: "replicapool", UserID: "admin"}}, "", state, run)
+	// Even a future pending format carrying deviceRecord-shaped fields must
+	// never become a committed record that startup Heal reattaches or deletes.
+	pending := deviceRecord{Mounter: mounterNBD, Device: "/dev/nbd7", Instance: "east", Pool: "replicapool", Image: "img"}
+	data, err := json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := b.deviceRecordPath("/stage") + pendingSuffix
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.Heal(context.Background())
+	if len(run.calls) != 0 {
+		t.Fatalf("pending ownership must not enter Heal: %v", run.calls)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("Heal removed pending ownership: %v", err)
 	}
 }

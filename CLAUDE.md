@@ -670,12 +670,23 @@ leaves the StatefulSet running as the standing workload.
   per (cluster,user) per node, that self-fenced EVERY volume the node had mapped
   for the user (`map failed: (108) Cannot send after transport endpoint
   shutdown`). NOT an IP match: a foreign writer sharing this node's IP (NAT, a
-  VIP) must still be fenced (review finding). A failed post-map step unmaps on a
-  non-cancelled ctx; a `.pending` marker beside the device record spans map ->
-  record, and ONLY when an earlier attempt left one does a fresh stage unmap
-  unrecorded local maps of the image (never a recorded device, never one that is
-  mounted / dm-held) -- without the marker, an unrecorded map may be a live
-  raw-block publish (a device-node bind that findmnt --source can't see).
+  VIP) must still be fenced (review finding). Every still-present krbd device
+  must yield a readable nonempty `client_addr`; a missing value fails the
+  fence closed. A failed post-map step unmaps on a non-cancelled ctx. Only
+  after a successful map does NodeStage persist `.pending` ownership of the
+  returned krbd map (boot ID + per-gendisk `diskseq` from
+  `/sys/class/block/rbdN/diskseq`, Linux 5.15+; sysfs inode/ctime is not stable
+  across cache eviction). A retry
+  recovers that exact map only when its identity, instance, image and device
+  listing still agree and it is neither recorded nor visibly in use; a bare
+  pre-map marker proves nothing. Successful unmap followed by a failing
+  `blockdev` probe clears ownership only when krbd sysfs shows the device
+  disappeared; any ambiguous result retains it. On older kernels without
+  `diskseq`, or for rbd-nbd (no reliable per-map identity here), a map whose
+  immediate cleanup fails is left alone for manual inspection. The same
+  applies if a crash interrupts the
+  short map-return-to-record window or ownership cannot be read; otherwise a
+  legacy raw-block bind (invisible to findmnt --source) could be unmapped.
   NodeStage/NodeUnstage are serialized per staging path inside the plugin
   (core's claim is released when it gives up on a cancelled call).
 - **NFS + kind co-located:** kind exhausts the default `fs.inotify.max_user_instances=128`,
