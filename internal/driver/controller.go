@@ -293,10 +293,10 @@ func (s *controllerServer) ValidateVolumeCapabilities(_ context.Context, req *cs
 }
 
 func unsupportedAccess(name string, c *csi.VolumeCapability, caps backend.Capabilities) string {
+	if c.GetBlock() != nil && !caps.BlockDevice {
+		return fmt.Sprintf("backend %q only supports filesystem volumes", name)
+	}
 	if caps.NodeLocal {
-		if c.GetBlock() != nil && !caps.BlockDevice {
-			return fmt.Sprintf("node-local backend %q only supports filesystem volumes", name)
-		}
 		return fmt.Sprintf("node-local backend %q cannot serve multi-node access mode %s", name, c.GetAccessMode().GetMode())
 	}
 	return fmt.Sprintf("backend %q cannot serve access mode %s for a filesystem volume (multi-node requires volumeMode: Block)",
@@ -308,9 +308,10 @@ func unsupportedAccess(name string, c *csi.VolumeCapability, caps backend.Capabi
 // backend, and for a backend that is itself a shared filesystem (cephfs/nfs,
 // BlockDevice=false), but NOT for a filesystem on a block-device backend: a single
 // rbd image cannot back a shared cross-node mount -- each node's filesystem would
-// corrupt the others. Node-local volumes cannot serve any multi-node mode.
+// corrupt the others. Filesystem backends cannot serve raw block, and node-local
+// volumes cannot serve any multi-node mode.
 func accessModeSupported(c *csi.VolumeCapability, caps backend.Capabilities) bool {
-	if caps.NodeLocal && c.GetBlock() != nil && !caps.BlockDevice {
+	if c.GetBlock() != nil && !caps.BlockDevice {
 		return false
 	}
 	switch c.GetAccessMode().GetMode() {

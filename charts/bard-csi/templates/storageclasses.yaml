@@ -26,7 +26,7 @@ parameters:
   {{- end }}
 {{- end }}
 reclaimPolicy: {{ .reclaimPolicy | default "Delete" }}
-allowVolumeExpansion: {{ .allowVolumeExpansion | default true }}
+allowVolumeExpansion: {{ if hasKey . "allowVolumeExpansion" }}{{ .allowVolumeExpansion }}{{ else }}true{{ end }}
 volumeBindingMode: {{ .volumeBindingMode | default "WaitForFirstConsumer" }}
 {{- with .mountOptions }}
 mountOptions:

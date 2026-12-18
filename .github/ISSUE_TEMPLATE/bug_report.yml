@@ -38,6 +38,7 @@ body:
         - lvm
         - iscsi
         - btrfs
+        - sharedfs
         - custom plugin
         - not backend-specific
     validations:

@@ -207,9 +207,10 @@ type Capabilities struct {
 	// calls /controller/publish before NodeStage and /controller/unpublish after
 	// NodeUnstage. Node-mapped backends (Ceph RBD, LVM) leave it false.
 	RequiresControllerPublish bool `json:"requiresControllerPublish"`
-	// NodeLocal excludes multi-node access modes. A node-local filesystem
-	// (BlockDevice=false) also rejects raw block requests.
-	NodeLocal   bool `json:"nodeLocal"`
+	// NodeLocal excludes multi-node access modes.
+	NodeLocal bool `json:"nodeLocal"`
+	// BlockDevice is true when the backend can expose raw block. Filesystem
+	// backends (BlockDevice=false) reject raw block requests.
 	BlockDevice bool `json:"blockDevice"`
 	Snapshots   bool `json:"snapshots"`
 	Expand      bool `json:"expand"`

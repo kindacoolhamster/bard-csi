@@ -13,6 +13,7 @@ the most feature-rich (see [Status](#status)) and where the deeper features are
 proven — but it is one backend among several: **CephFS** (a shared, ReadWriteMany
 filesystem), **NFS**, **LVM** (block volumes carved from a shared volume group),
 **Btrfs** (single-node subvolumes with quotas and native snapshots),
+**SharedFS** (RWX directories on an operator-mounted shared POSIX filesystem),
 and **iSCSI** (network block that attaches via the control plane, with per-node LUN
 masking). Together they show the backend contract generalises across very different
 storage shapes (network block, distributed filesystem, network filesystem,
@@ -65,7 +66,7 @@ itself, see [docs/writing-a-plugin.md](docs/writing-a-plugin.md).
                 │  HTTP+JSON over a unix socket   (pkg/bardplugin)
         ┌───────┴────────┐
         ▼                ▼
-   ceph-rbd plugin    nfs plugin          (sidecars; ship their own tools)
+   ceph-rbd plugin    sharedfs plugin     (sidecars; ship their own tools)
    cmd/bard-plugin-*  internal/cephplugin
 ```
 
@@ -75,7 +76,7 @@ itself, see [docs/writing-a-plugin.md](docs/writing-a-plugin.md).
 | `internal/backend` | Internal `Backend` interface + capability model + registry (what core programs against). |
 | `internal/backend/plugin` | `Client`: dials a plugin's socket and implements `backend.Backend` by proxying to it. |
 | `internal/cephplugin` | Ceph RBD plugin backend — depends only on `pkg/bardplugin`, exactly like a third-party plugin. |
-| `cmd/bard-plugin-*` | The plugin binaries — `ceph-rbd`, `cephfs`, `nfs`, `lvm`, `iscsi`, `btrfs` (own images, own tools), plus `conformance`, the acceptance-test tool for any plugin. |
+| `cmd/bard-plugin-*` | The plugin binaries — `ceph-rbd`, `cephfs`, `nfs`, `lvm`, `iscsi`, `btrfs`, `sharedfs` (own images, own tools), plus `conformance`, the acceptance-test tool for any plugin. |
 | `cmd/kubectl-bard` | The `kubectl bard inspect` client (see [Day-2](#day-2-the-consistency-scanner)). |
 | `internal/dispatch` | Resolves `(StorageClass params, topology)` → `(backend, instance, zone)`. |
 | `internal/driver` | The three CSI gRPC services + the unix-socket gRPC server. |
@@ -100,6 +101,7 @@ See [docs/writing-a-plugin.md](docs/writing-a-plugin.md). Worked examples:
 [NFS](cmd/bard-plugin-nfs/main.go) (a network filesystem),
 [LVM](cmd/bard-plugin-lvm/main.go) (shared-VG block, RWO),
 [Btrfs](deploy/examples/btrfs/) (node-local filesystem, RWO),
+[SharedFS](deploy/examples/sharedfs/) (operator-mounted shared filesystem, RWX),
 [iSCSI](cmd/bard-plugin-iscsi/main.go) (network block with control-plane attach —
 the reference `ControllerPublish` backend, masking a LUN to the node's initiator),
 and [localpath](plugins/localpath/bard-plugin-localpath) — a directory bind-mount
@@ -206,9 +208,9 @@ helm upgrade --install bard-csi ... --set metrics.enabled=true \
 
 The implemented-feature inventory and the roadmap live in [STATUS.md](STATUS.md).
 
-The seven backends are **not equally proven**, and the feature list is the union
+The eight backends are **not equally proven**, and the feature list is the union
 across all of them. **Ceph RBD** and **iSCSI** are the two carrying real weight
-(Stable); **CephFS** is Beta; **NFS**, **LVM** and **Btrfs** are Experimental; **localpath**
+(Stable); **CephFS** is Beta; **NFS**, **LVM**, **Btrfs** and **SharedFS** are Experimental; **localpath**
 is a Python reference plugin, not for production. See
 [Backend maturity](STATUS.md#backend-maturity) for what each tier means and the
 per-backend caveats.

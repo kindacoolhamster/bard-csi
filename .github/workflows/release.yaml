@@ -55,7 +55,7 @@ jobs:
         run: |
           mkdir -p dist
           ver="${GITHUB_REF_NAME:-dev}"
-          for cmd in bard-csi bard-plugin-ceph-rbd bard-plugin-cephfs bard-plugin-nfs bard-plugin-lvm bard-plugin-iscsi bard-plugin-btrfs; do
+          for cmd in bard-csi bard-plugin-ceph-rbd bard-plugin-cephfs bard-plugin-nfs bard-plugin-lvm bard-plugin-iscsi bard-plugin-btrfs bard-plugin-sharedfs; do
             out="dist/${cmd}-${GOOS}-${GOARCH}"
             go build -ldflags "-X main.version=${ver}" -o "$out" ./cmd/$cmd
           done

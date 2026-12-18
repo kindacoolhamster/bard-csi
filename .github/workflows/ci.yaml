@@ -47,6 +47,20 @@ jobs:
           out=$(helm template bard charts/bard-csi -f deploy/examples/btrfs/values.yaml)
           test "$(grep -c 'name: btrfs-plugin$' <<<"$out")" -eq 2 || { echo "expected Btrfs sidecars on both planes"; exit 1; }
           grep -q 'csi.storage.k8s.io/fstype: btrfs' <<<"$out" || { echo "Btrfs class must override the default filesystem"; exit 1; }
+          grep -q 'allowVolumeExpansion: true' <<<"$out" || { echo "Btrfs class must retain expansion"; exit 1; }
+          out=$(helm template bard charts/bard-csi -f deploy/examples/sharedfs/values.yaml)
+          test "$(grep -c 'name: sharedfs-plugin$' <<<"$out")" -eq 2 || { echo "expected SharedFS sidecars on both planes"; exit 1; }
+          grep -q 'csi.storage.k8s.io/fstype: sharedfs' <<<"$out" || { echo "SharedFS class must declare its filesystem type"; exit 1; }
+          grep -q 'allowVolumeExpansion: false' <<<"$out" || { echo "SharedFS class must disable unsupported expansion"; exit 1; }
+          test "$(grep -c 'path: /var/lib/bard-sharedfs$' <<<"$out")" -eq 2 || { echo "expected SharedFS hostPath on both planes"; exit 1; }
+          test "$(grep -A1 'path: /var/lib/bard-sharedfs$' <<<"$out" | grep -c 'type: Directory$')" -eq 2 \
+            || { echo "SharedFS hostPaths must require an existing Directory"; exit 1; }
+          controller=$(helm template bard charts/bard-csi -f deploy/examples/sharedfs/values.yaml --show-only templates/controller.yaml)
+          ! grep -q 'privileged: true' <<<"$controller" || { echo "SharedFS controller must not be privileged"; exit 1; }
+          node=$(helm template bard charts/bard-csi -f deploy/examples/sharedfs/values.yaml --show-only templates/node.yaml)
+          grep -q 'privileged: true' <<<"$node" || { echo "SharedFS node must be privileged"; exit 1; }
+          out=$(helm template bard charts/bard-csi --set 'storageClasses[0].name=default-expand')
+          grep -q 'allowVolumeExpansion: true' <<<"$out" || { echo "omitted expansion setting must retain the chart default"; exit 1; }
           # ceph-rbd profile: render WITH an instance and assert the sidecar and
           # BackendCluster actually appear. `enabled` alone emits no plugin
           # container, ConfigMap or BackendCluster at all (the profile keys off a
@@ -234,7 +248,7 @@ jobs:
 
   conformance:
     # The wire-contract bar: drive the Python localpath plugin (which shares no
-    # code with the tool) over its unix socket with bard-plugin-conformance.
+    # code with the tool) and the real SharedFS plugin over their unix sockets.
     # Control plane as the runner user, then again under sudo to add the node
     # plane (real bind mounts). The tool is prebuilt into the workspace temp
     # dir so the sudo run reuses it (go isn't on root's PATH) and neither run
@@ -248,7 +262,23 @@ jobs:
         with:
           go-version-file: go.mod
       - name: build the conformance tool
-        run: go build -o "$RUNNER_TEMP/bard-plugin-conformance" ./cmd/bard-plugin-conformance
+        run: |
+          go build -o "$RUNNER_TEMP/bard-plugin-conformance" ./cmd/bard-plugin-conformance
+          go build -o "$RUNNER_TEMP/bard-plugin-sharedfs" ./cmd/bard-plugin-sharedfs
+      - name: sharedfs conformance -- control plane
+        run: |
+          PLUGIN="$RUNNER_TEMP/bard-plugin-sharedfs" \
+          TOOL="$RUNNER_TEMP/bard-plugin-conformance" \
+          bash hack/conformance-sharedfs-test.sh
+      # Real bind mounts exercise internal/bindmount, shared with Btrfs. Keep
+      # them private so a failed teardown cannot leak mounts onto the runner.
+      - name: sharedfs conformance -- node plane (root, private mount namespace)
+        run: |
+          sudo unshare --mount --propagation private \
+            env PLUGIN="$RUNNER_TEMP/bard-plugin-sharedfs" \
+                TOOL="$RUNNER_TEMP/bard-plugin-conformance" \
+                TMPDIR="$RUNNER_TEMP" \
+            bash hack/conformance-sharedfs-test.sh -node
       - name: conformance -- control plane
         run: TOOL="$RUNNER_TEMP/bard-plugin-conformance" bash hack/conformance-localpath-test.sh
       - name: conformance -- node plane (root)

@@ -29,7 +29,7 @@ image:
 	podman save -o $(IMAGE_TAR) $(IMAGE)
 
 # The same images the release workflow publishes (.github/workflows/images.yaml).
-PLUGINS ?= ceph-rbd cephfs nfs lvm iscsi btrfs localpath
+PLUGINS ?= ceph-rbd cephfs nfs lvm iscsi btrfs sharedfs localpath
 
 images: image  ## build core + every backend plugin image, save tars
 	for p in $(PLUGINS); do \

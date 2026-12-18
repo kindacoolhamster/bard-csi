@@ -294,7 +294,7 @@ plugins:
     # Mixed local+targetd instances in one release are supported; controller.nodeSelector
     # still pins the controller to a LOCAL instance's target host if one is configured.
 
-  # nfs / lvm / btrfs have no high-level profile yet — configure them via the low-level
+  # nfs / lvm / btrfs / sharedfs have no high-level profile yet — configure them via the low-level
   # override (B): set socket + controller/node {args, volumes, host flags}.
   # my-plugin:
   #   enabled: false
