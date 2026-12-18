@@ -38,6 +38,7 @@ func TestDataPoolThreadsThroughProvisioning(t *testing.T) {
 	b := New(map[string]ClusterConfig{
 		"east": {Monitors: []string{"10.0.0.10:6789"}, Pool: "replicapool", UserID: "admin"},
 	}, "", "", run)
+	b.flattenAsync = false // finish clone work before inspecting and resetting run.calls
 	ctx := context.Background()
 	params := map[string]string{paramDataPool: "ec-data"}
 
