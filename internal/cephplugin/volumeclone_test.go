@@ -163,6 +163,70 @@ func TestCloneCreateResumesAfterInterruption(t *testing.T) {
 	}
 }
 
+type cloneEEXISTRaceRunner struct {
+	inner      *fakerun.Runner
+	winnerSnap string
+	race       bool
+}
+
+func (r *cloneEEXISTRaceRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	if name == "rbd" && r.race {
+		for i, arg := range args {
+			if arg != "clone" || i+2 >= len(args) {
+				continue
+			}
+			r.race = false
+			dest := args[i+2]
+			if _, err := r.inner.Run(ctx, "rbd", "clone", r.winnerSnap, dest); err != nil {
+				return "", err
+			}
+			if _, err := r.inner.Run(ctx, "rbd", "image-meta", "set", dest, imgMetaSource, "snap:"+r.winnerSnap); err != nil {
+				return "", err
+			}
+			return "", errors.New("rbd: clone: (17) File exists")
+		}
+	}
+	return r.inner.Run(ctx, name, args...)
+}
+
+func TestPVCCloneEEXISTRaceDoesNotStampWinner(t *testing.T) {
+	ctx := context.Background()
+	run := &cloneEEXISTRaceRunner{inner: fakerun.New()}
+	b := cloneTestBackend(run)
+	b.flattenAsync = false
+	src, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "source", CapacityBytes: 1 << 30, Instance: "east"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "winner", CapacityBytes: 1 << 30, Instance: "east"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winnerSnap, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{
+		Name: "winner-snap", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: winner.Location, Name: winner.Name},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.winnerSnap = winnerSnap.Location + "/" + winnerSnap.Name
+	run.race = true
+	req := &bardplugin.CreateVolumeRequest{
+		Name: "raced", CapacityBytes: 1 << 30, Instance: "east",
+		SourceVolume: &bardplugin.VolumeRef{Instance: "east", Location: src.Location, Name: src.Name},
+	}
+	if _, err := b.CreateVolume(ctx, req); err == nil {
+		t.Fatal("PVC clone EEXIST must fail for a verified retry")
+	}
+	spec := src.Location + "/" + shortName(volNamePrefix, req.Name)
+	if got := b.imageMeta(ctx, run.inner, spec, imgMetaSource); got != "snap:"+run.winnerSnap {
+		t.Fatalf("racing create overwrote winner source stamp: %q", got)
+	}
+	var status *bardplugin.StatusError
+	if _, err := b.CreateVolume(ctx, req); !errors.As(err, &status) || status.Code != bardplugin.CodeAlreadyExists {
+		t.Fatalf("retry must reject the winner's different COW parent, got %v", err)
+	}
+}
+
 // DeleteVolume blocked by clone-linked trashed snapshots (a lost out-of-band
 // flatten, or a deleted snapshot with live restores) must kick the children's
 // flatten so the retry converges without operator action.
@@ -208,6 +272,79 @@ func TestSourceDeleteConvergesByFlatteningChildren(t *testing.T) {
 	}
 	if _, err := b.imageInfo(ctx, nil, cloneSpec); err != nil {
 		t.Fatalf("restored clone must survive: %v", err)
+	}
+}
+
+func TestSourceDeletePreservesUnfinishedCloneParent(t *testing.T) {
+	for _, inherited := range []bool{false, true} {
+		name := map[bool]string{false: "missing-stamp", true: "inherited-stamp"}[inherited]
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			run := fakerun.New()
+			b := cloneTestBackend(run)
+			b.flattenAsync = false
+			root, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "root", CapacityBytes: 1 << 30, Instance: "east"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := bardplugin.VolumeRef{Instance: "east", Location: root.Location, Name: root.Name}
+			if inherited {
+				rootSnap, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "root-snap", SourceVolume: src})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mid, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{
+					Name: "mid", CapacityBytes: 1 << 30, Instance: "east",
+					SourceSnapshot: &bardplugin.VolumeRef{Instance: "east", Location: rootSnap.Location, Name: rootSnap.Name},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				src = bardplugin.VolumeRef{Instance: "east", Location: mid.Location, Name: mid.Name}
+			}
+			snap, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "child-snap", SourceVolume: src})
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapRef := bardplugin.VolumeRef{Instance: "east", Location: snap.Location, Name: snap.Name}
+			completeReq := &bardplugin.CreateVolumeRequest{Name: "complete", CapacityBytes: 1 << 30, Instance: "east", SourceSnapshot: &snapRef}
+			complete, err := b.CreateVolume(ctx, completeReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unfinishedSpec := src.Location + "/" + shortName(volNamePrefix, "unfinished")
+			if _, err := run.Run(ctx, "rbd", "clone", snap.Location+"/"+snap.Name, unfinishedSpec, "--rbd-default-clone-format", "2"); err != nil {
+				t.Fatal(err)
+			}
+			parentSpec := src.Location + "/" + src.Name
+			if got, want := b.imageMeta(ctx, run, unfinishedSpec, imgMetaSource), b.imageMeta(ctx, run, parentSpec, imgMetaSource); got != want {
+				t.Fatalf("unfinished clone stamp %q, want inherited %q", got, want)
+			}
+			if err := b.DeleteSnapshot(ctx, &bardplugin.DeleteSnapshotRequest{Snapshot: snapRef}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.DeleteVolume(ctx, &bardplugin.DeleteVolumeRequest{Volume: src}); err == nil {
+				t.Fatal("source delete must retry while children still link to a trashed snapshot")
+			}
+			if p, _, err := b.imageParent(ctx, nil, unfinishedSpec); err != nil || p != parentSpec {
+				t.Fatalf("unfinished clone lost the only evidence for replay: parent %q, err %v", p, err)
+			}
+			completeSpec := complete.Location + "/" + complete.Name
+			if p, _, err := b.imageParent(ctx, nil, completeSpec); err != nil || p != "" {
+				t.Fatalf("completed child must still flatten for delete convergence: parent %q, err %v", p, err)
+			}
+			if _, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{
+				Name: "unfinished", CapacityBytes: 1 << 30, Instance: "east", SourceSnapshot: &snapRef,
+			}); err != nil {
+				t.Fatalf("unfinished child must still resume: %v", err)
+			}
+			if err := b.DeleteVolume(ctx, &bardplugin.DeleteVolumeRequest{Volume: src}); err == nil {
+				t.Fatal("first retry must flatten the now-completed child")
+			}
+			if err := b.DeleteVolume(ctx, &bardplugin.DeleteVolumeRequest{Volume: src}); err != nil {
+				t.Fatalf("source delete must converge after completed children flatten: %v", err)
+			}
+		})
 	}
 }
 
