@@ -427,12 +427,18 @@ leaves the StatefulSet running as the standing workload.
   image-meta** -- so a fresh clone already carries the source's descriptor,
   including a KMIP UID that, left in place, would make the clone's delete Destroy
   the SOURCE's HSM object. CreateVolume therefore strips what describes the
-  SOURCE from every clone/restore (`stripInheritedMeta`): `bard.static` (it made
-  a restore of a static image a silent delete no-op -- leaked image + key,
-  live-reproduced 2026-10-29), the owner labels, and snapshot-qualified
-  `<key>@<snap>` keys; a resumed create also recognises an INHERITED
-  `bard.source` (clone's rbd parent == requested source AND stamp == parent's)
-  instead of failing AlreadyExists forever. The fake runner models the copy.
+  SOURCE from every new clone/restore (`stripInheritedMeta`): `bard.static` (it
+  made a restore of a static image a silent delete no-op -- leaked image + key,
+  live-reproduced 2026-10-29), the owner labels, and Bard's snapshot-qualified
+  `bard.<key>@<snap>` keys. Replays retain the child's own owner labels and
+  snapshot keys, and an inherited `bard.source` can be resumed only if the
+  clone's COW parent image AND snapshot match the request. A matching stamp
+  alone is insufficient; an unstamped parentless static image cannot be
+  adopted as a clone. A flattened pre-upgrade clone without a source stamp is
+  still replayable when not marked static. Snapshot replays also retry the
+  depth-gated flatten; source deletion only flattens completed children, since
+  an unfinished child's parent link is the evidence its create retry needs.
+  The fake runner models the copy.
   `CreateVolume` calls `inheritEncryption` on EVERY create of an encrypted clone,
   fresh or resumed (a provisioner retry once skipped it and advertised no key
   identity); each field prefers the clone's own value, else the source's. It copies the

@@ -2,7 +2,9 @@ package cephplugin
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -38,26 +40,50 @@ func TestRealCephCloneOfStaticImageIsReaped(t *testing.T) {
 	}
 	defer cleanup()
 	params := map[string]string{"pool": pool}
-	name := "clonemeta-" + time.Now().Format("150405")
+	var nonce [12]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf("clonemeta-%x", nonce)
 
+	cleanupVolume := func(ref bardplugin.VolumeRef) {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+		defer cancel()
+		spec := ref.Location + "/" + ref.Name
+		if err := be.imageMetaRemove(cleanupCtx, conn, spec, imgMetaStatic); err != nil {
+			t.Errorf("cleanup: remove static mark from %s: %v", spec, err)
+		}
+		var lastErr error
+		for {
+			if err := be.DeleteVolume(cleanupCtx, &bardplugin.DeleteVolumeRequest{Volume: ref, Secrets: secrets}); err != nil {
+				lastErr = err
+			} else if _, err := be.imageInfo(cleanupCtx, conn, spec); errors.Is(err, errImageNotFound) {
+				return
+			} else {
+				lastErr = fmt.Errorf("delete reported success but image check returned %v", err)
+			}
+			select {
+			case <-cleanupCtx.Done():
+				t.Errorf("cleanup: volume %s not deleted: %v (last error: %v)", spec, cleanupCtx.Err(), lastErr)
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+
+	srcSpec := pool + "/" + shortName(volNamePrefix, name)
+	if _, err := be.imageInfo(ctx, conn, srcSpec); !errors.Is(err, errImageNotFound) {
+		t.Fatalf("refusing to create over existing or unreadable source %s: %v", srcSpec, err)
+	}
+	srcRef := bardplugin.VolumeRef{Instance: instance, Location: pool, Name: shortName(volNamePrefix, name)}
+	defer cleanupVolume(srcRef)
 	src, err := be.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: name, CapacityBytes: 16 << 20, Instance: instance, Parameters: params, Secrets: secrets})
 	if err != nil {
 		t.Fatalf("CreateVolume: %v", err)
 	}
-	srcRef := bardplugin.VolumeRef{Instance: instance, Location: src.Location, Name: src.Name}
-	srcSpec := src.Location + "/" + src.Name
-	// Cleanup: un-mark the source so its own delete can reap it, then delete with
-	// retries (a PVC clone's out-of-band flatten may still hold it briefly).
-	defer func() {
-		_ = be.imageMetaRemove(ctx, conn, srcSpec, imgMetaStatic)
-		for i := 0; i < 30; i++ {
-			if be.DeleteVolume(ctx, &bardplugin.DeleteVolumeRequest{Volume: srcRef, Secrets: secrets}) == nil {
-				return
-			}
-			time.Sleep(2 * time.Second)
-		}
-		t.Errorf("cleanup: source %s not deleted", srcSpec)
-	}()
+	if src.Location+"/"+src.Name != srcSpec {
+		t.Fatalf("unexpected source identity %s/%s, expected %s", src.Location, src.Name, srcSpec)
+	}
 	if err := be.imageMetaSet(ctx, conn, srcSpec, imgMetaStatic, "true"); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +95,13 @@ func TestRealCephCloneOfStaticImageIsReaped(t *testing.T) {
 		t.Fatalf("CreateSnapshot: %v", err)
 	}
 	snapRef := bardplugin.VolumeRef{Instance: instance, Location: snap.Location, Name: snap.Name}
-	defer be.DeleteSnapshot(ctx, &bardplugin.DeleteSnapshotRequest{Snapshot: snapRef, Secrets: secrets})
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := be.DeleteSnapshot(cleanupCtx, &bardplugin.DeleteSnapshotRequest{Snapshot: snapRef, Secrets: secrets}); err != nil {
+			t.Errorf("cleanup: snapshot %s/%s: %v", snapRef.Location, snapRef.Name, err)
+		}
+	}()
 
 	for _, tc := range []struct {
 		kind string
@@ -79,12 +111,21 @@ func TestRealCephCloneOfStaticImageIsReaped(t *testing.T) {
 		{"clone", &bardplugin.CreateVolumeRequest{Name: name + "-clone", SourceVolume: &srcRef}},
 	} {
 		tc.req.CapacityBytes, tc.req.Instance, tc.req.Parameters, tc.req.Secrets = 16<<20, instance, params, secrets
+		cpSpec := pool + "/" + shortName(volNamePrefix, tc.req.Name)
+		if _, err := be.imageInfo(ctx, conn, cpSpec); !errors.Is(err, errImageNotFound) {
+			t.Fatalf("refusing to create over existing or unreadable clone %s: %v", cpSpec, err)
+		}
+		// Register cleanup before CreateVolume: an error after rbd clone may
+		// leave an image even though the call returned no volume handle.
+		cpRef := bardplugin.VolumeRef{Instance: instance, Location: pool, Name: shortName(volNamePrefix, tc.req.Name)}
+		defer cleanupVolume(cpRef)
 		cp, err := be.CreateVolume(ctx, tc.req)
 		if err != nil {
 			t.Fatalf("%s: CreateVolume: %v", tc.kind, err)
 		}
-		cpRef := bardplugin.VolumeRef{Instance: instance, Location: cp.Location, Name: cp.Name}
-		cpSpec := cp.Location + "/" + cp.Name
+		if cp.Location+"/"+cp.Name != cpSpec {
+			t.Fatalf("%s: unexpected clone identity %s/%s, expected %s", tc.kind, cp.Location, cp.Name, cpSpec)
+		}
 		for _, k := range []string{imgMetaStatic, "bard.pvname"} {
 			if v, err := be.imageMetaGetChecked(ctx, conn, cpSpec, k); err != nil || v != "" {
 				t.Errorf("%s: inherited %s=%q (err %v)", tc.kind, k, v, err)
@@ -98,7 +139,11 @@ func TestRealCephCloneOfStaticImageIsReaped(t *testing.T) {
 			if delErr = be.DeleteVolume(ctx, &bardplugin.DeleteVolumeRequest{Volume: cpRef, Secrets: secrets}); delErr == nil {
 				break
 			}
-			time.Sleep(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				t.Fatalf("%s: DeleteVolume: %v (context: %v)", tc.kind, delErr, ctx.Err())
+			case <-time.After(2 * time.Second):
+			}
 		}
 		if delErr != nil {
 			t.Fatalf("%s: DeleteVolume: %v", tc.kind, delErr)

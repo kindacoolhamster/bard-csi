@@ -72,6 +72,47 @@ func TestCloneDepthDisabled(t *testing.T) {
 	}
 }
 
+func TestSnapshotReplayRetriesDepthFlatten(t *testing.T) {
+	run := fakerun.New()
+	b := cloneTestBackend(run).WithCloneDepthLimit(0)
+	b.flattenAsync = false
+	ctx := context.Background()
+
+	base, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "base", CapacityBytes: 1 << 30, Instance: "east"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := bardplugin.VolumeRef{Instance: "east", Location: base.Location, Name: base.Name}
+	for _, name := range []string{"first", "second"} {
+		snap, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: name, SourceVolume: parent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &bardplugin.CreateVolumeRequest{
+			Name: name, CapacityBytes: 1 << 30, Instance: "east",
+			SourceSnapshot: &bardplugin.VolumeRef{Instance: "east", Location: snap.Location, Name: snap.Name},
+		}
+		vol, err := b.CreateVolume(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent = bardplugin.VolumeRef{Instance: "east", Location: vol.Location, Name: vol.Name}
+		if name == "second" {
+			spec := vol.Location + "/" + vol.Name
+			if depth, _, err := b.cloneDepth(ctx, nil, spec); err != nil || depth != 2 {
+				t.Fatalf("setup: clone depth = %d, err %v, want 2", depth, err)
+			}
+			b.WithCloneDepthLimit(2)
+			if _, err := b.CreateVolume(ctx, req); err != nil {
+				t.Fatalf("snapshot replay: %v", err)
+			}
+			if p, _, err := b.imageParent(ctx, nil, spec); err != nil || p != "" {
+				t.Fatalf("replayed deep clone must flatten, parent = %q, err %v", p, err)
+			}
+		}
+	}
+}
+
 // Driving the real CreateVolume/CreateSnapshot path, an iterative snapshot->restore
 // chain is flattened automatically once it reaches the limit -- so the chain can't
 // grow without bound toward rbd's hard parent-depth cap.

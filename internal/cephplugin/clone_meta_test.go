@@ -18,7 +18,9 @@ import (
 
 func newCloneMetaBackend() (*Backend, *fakerun.Runner) {
 	run := fakerun.New()
-	return New(map[string]ClusterConfig{"east": {Monitors: []string{"10.0.0.10:6789"}, Pool: "replicapool", UserID: "admin"}}, "", "", run), run
+	b := New(map[string]ClusterConfig{"east": {Monitors: []string{"10.0.0.10:6789"}, Pool: "replicapool", UserID: "admin"}}, "", "", run)
+	b.flattenAsync = false // finish depth checks before tests swap the runner to inject errors
+	return b, run
 }
 
 func metaList(t *testing.T, run *fakerun.Runner, spec string) string {
@@ -244,6 +246,273 @@ func (b *Backend) imageMeta(ctx context.Context, run *fakerun.Runner, spec, key 
 
 func snapRef(r *bardplugin.CreateSnapshotResponse) *bardplugin.VolumeRef {
 	return &bardplugin.VolumeRef{Instance: "east", Location: r.Location, Name: r.Name}
+}
+
+func TestInheritedStampMatchingWrongSourceIsAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	b, run := newCloneMetaBackend()
+	params := map[string]string{"pool": "replicapool"}
+	root, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "root", CapacityBytes: 1 << 30, Instance: "east", Parameters: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s1", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: root.Location, Name: root.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "mid", CapacityBytes: 1 << 30, Instance: "east", Parameters: params, SourceSnapshot: snapRef(s1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s2", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: mid.Location, Name: mid.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafSpec := "replicapool/" + shortName(volNamePrefix, "leaf")
+	if _, err := run.Run(ctx, "rbd", "clone", s2.Location+"/"+s2.Name, leafSpec, "--rbd-default-clone-format", "2"); err != nil {
+		t.Fatal(err)
+	}
+	req := &bardplugin.CreateVolumeRequest{Name: "leaf", CapacityBytes: 1 << 30, Instance: "east", Parameters: params, SourceSnapshot: snapRef(s1)}
+	if got := b.imageMeta(ctx, run, leafSpec, imgMetaSource); got != sourceDesc(req) {
+		t.Fatalf("setup: inherited stamp %q does not match request %q", got, sourceDesc(req))
+	}
+	var se *bardplugin.StatusError
+	if _, err := b.CreateVolume(ctx, req); !errors.As(err, &se) || se.Code != bardplugin.CodeAlreadyExists {
+		t.Fatalf("matching inherited stamp with a different COW parent must be AlreadyExists, got %v", err)
+	}
+}
+
+func TestPlainRetryCannotAdoptUnstampedClone(t *testing.T) {
+	ctx := context.Background()
+	b, run := newCloneMetaBackend()
+	params := map[string]string{"pool": "replicapool"}
+	src, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "src", CapacityBytes: 1 << 30, Instance: "east", Parameters: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: src.Location, Name: src.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafSpec := "replicapool/" + shortName(volNamePrefix, "leaf")
+	if _, err := run.Run(ctx, "rbd", "clone", snap.Location+"/"+snap.Name, leafSpec, "--rbd-default-clone-format", "2"); err != nil {
+		t.Fatal(err)
+	}
+	var se *bardplugin.StatusError
+	if _, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "leaf", CapacityBytes: 1 << 30, Instance: "east", Parameters: params}); !errors.As(err, &se) || se.Code != bardplugin.CodeAlreadyExists {
+		t.Fatalf("plain retry of a linked clone must be AlreadyExists, got %v", err)
+	}
+}
+
+func TestUnstampedStaticImageCannotBeAdoptedAsClone(t *testing.T) {
+	ctx := context.Background()
+	b, run := newCloneMetaBackend()
+	params := map[string]string{"pool": "replicapool"}
+	vol, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "static", CapacityBytes: 1 << 30, Instance: "east", Parameters: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := vol.Location + "/" + vol.Name
+	setMeta(t, run, spec, imgMetaStatic, "true")
+	req := &bardplugin.CreateVolumeRequest{Name: "static", CapacityBytes: 1 << 30, Instance: "east", Parameters: params, SourceSnapshot: &bardplugin.VolumeRef{Location: "replicapool", Name: "other@s"}}
+	var se *bardplugin.StatusError
+	if _, err := b.CreateVolume(ctx, req); !errors.As(err, &se) || se.Code != bardplugin.CodeAlreadyExists {
+		t.Fatalf("clone request must not adopt a static, parentless image: %v", err)
+	}
+	if got := b.imageMeta(ctx, run, spec, imgMetaStatic); got != "true" {
+		t.Fatalf("static mark was removed on incompatible retry: %q", got)
+	}
+}
+
+type failSourceGetRunner struct {
+	*fakerun.Runner
+	spec string
+}
+
+func (r failSourceGetRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	for i := range args {
+		if name == "rbd" && args[i] == "image-meta" && len(args) > i+3 &&
+			args[i+1] == "get" && args[i+2] == r.spec && args[i+3] == imgMetaSource {
+			return "", errors.New("transient metadata read error")
+		}
+	}
+	return r.Runner.Run(ctx, name, args...)
+}
+
+func TestReplayFailsClosedOnSourceMetadataReadError(t *testing.T) {
+	ctx := context.Background()
+	b, run := newCloneMetaBackend()
+	params := map[string]string{"pool": "replicapool"}
+	for _, name := range []string{"plain", "clone"} {
+		if _, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: name, CapacityBytes: 1 << 30, Instance: "east", Parameters: params}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		req  *bardplugin.CreateVolumeRequest
+	}{
+		{"plain", &bardplugin.CreateVolumeRequest{Name: "plain", CapacityBytes: 1 << 30, Instance: "east", Parameters: params}},
+		{"clone", &bardplugin.CreateVolumeRequest{Name: "clone", CapacityBytes: 1 << 30, Instance: "east", Parameters: params, SourceVolume: &bardplugin.VolumeRef{Location: "replicapool", Name: shortName(volNamePrefix, "plain")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b.run = failSourceGetRunner{Runner: run, spec: "replicapool/" + shortName(volNamePrefix, tc.name)}
+			defer func() { b.run = run }()
+			if _, err := b.CreateVolume(ctx, tc.req); err == nil || !strings.Contains(err.Error(), "transient metadata read error") {
+				t.Fatalf("metadata read failure must fail the retry, got %v", err)
+			}
+		})
+	}
+}
+
+func TestReplayKeepsChildOwnerAndVendorMetadata(t *testing.T) {
+	ctx := context.Background()
+	b, run := newCloneMetaBackend()
+	params := map[string]string{"pool": "replicapool"}
+	src, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "src", CapacityBytes: 1 << 30, Instance: "east", Parameters: map[string]string{"pool": "replicapool", "csi.storage.k8s.io/pv/name": "pv-source"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcSpec := src.Location + "/" + src.Name
+	setMeta(t, run, srcSpec, "vendor@tag", "keep")
+	snap, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: src.Location, Name: src.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &bardplugin.CreateVolumeRequest{Name: "copy", CapacityBytes: 1 << 30, Instance: "east", Parameters: map[string]string{"pool": "replicapool", "csi.storage.k8s.io/pv/name": "pv-child"}, SourceSnapshot: snapRef(snap)}
+	cp, err := b.CreateVolume(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpSpec := cp.Location + "/" + cp.Name
+	if got := b.imageMeta(ctx, run, cpSpec, "vendor@tag"); got != "keep" {
+		t.Fatalf("fresh clone stripped a vendor key: %q", got)
+	}
+	setMeta(t, run, cpSpec, "vendor@child", "keep-child")
+	// A later replay may lack operability labels; it must not erase the child's.
+	req.Parameters = params
+	if _, err := b.CreateVolume(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{"bard.pvname": "pv-child", "vendor@tag": "keep", "vendor@child": "keep-child"} {
+		if got := b.imageMeta(ctx, run, cpSpec, k); got != want {
+			t.Errorf("replay changed %s: got %q, want %q", k, got, want)
+		}
+	}
+}
+
+func TestCloneReplayAfterFlattenAndTempSnapshotRemoval(t *testing.T) {
+	for _, mode := range []string{"flattened-snapshot", "preupgrade-unstamped-flatten", "pvc-temp-snapshot-trashed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			b, run := newCloneMetaBackend()
+			params := map[string]string{"pool": "replicapool"}
+			src, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "src", CapacityBytes: 1 << 30, Instance: "east", Parameters: params})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srcSpec := src.Location + "/" + src.Name
+			req := &bardplugin.CreateVolumeRequest{Name: "copy", CapacityBytes: 1 << 30, Instance: "east", Parameters: params}
+			cpSpec := "replicapool/" + shortName(volNamePrefix, "copy")
+			if mode != "pvc-temp-snapshot-trashed" {
+				s, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: src.Location, Name: src.Name}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.SourceSnapshot = snapRef(s)
+				if mode == "flattened-snapshot" {
+					if _, err := b.CreateVolume(ctx, req); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := run.Run(ctx, "rbd", "clone", s.Location+"/"+s.Name, cpSpec, "--rbd-default-clone-format", "2"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := run.Run(ctx, "rbd", "flatten", cpSpec); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				req.SourceVolume = &bardplugin.VolumeRef{Instance: "east", Location: src.Location, Name: src.Name}
+				tmp := srcSpec + "@" + shortName(tmpClonePrefix, req.Name)
+				for _, args := range [][]string{
+					{"snap", "create", tmp},
+					{"clone", tmp, cpSpec, "--rbd-default-clone-format", "2"},
+					{"snap", "rm", tmp},
+				} {
+					if _, err := run.Run(ctx, "rbd", args...); err != nil {
+						t.Fatal(err)
+					}
+				}
+				setMeta(t, run, cpSpec, imgMetaSource, sourceDesc(req))
+				parent, snap, _, err := b.imageParentSnap(ctx, nil, cpSpec)
+				if err != nil || parent != srcSpec || snap != shortName(tmpClonePrefix, req.Name) {
+					t.Fatalf("setup: trashed temp snapshot link = %s@%s, err %v", parent, snap, err)
+				}
+			}
+			if _, err := b.CreateVolume(ctx, req); err != nil {
+				t.Fatalf("legitimate %s replay: %v", mode, err)
+			}
+			if got := b.imageMeta(ctx, run, cpSpec, imgMetaSource); got != sourceDesc(req) {
+				t.Fatalf("replay stamp = %q, want %q", got, sourceDesc(req))
+			}
+		})
+	}
+}
+
+func TestReplayKeepsChildOwnerEvenWhenSameAsParent(t *testing.T) {
+	ctx := context.Background()
+	b, run := newCloneMetaBackend()
+	parentParams := map[string]string{"pool": "replicapool", "csi.storage.k8s.io/pv/name": "shared-label"}
+	src, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "src", CapacityBytes: 1 << 30, Instance: "east", Parameters: parentParams})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: src.Location, Name: src.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &bardplugin.CreateVolumeRequest{Name: "copy", CapacityBytes: 1 << 30, Instance: "east", Parameters: parentParams, SourceSnapshot: snapRef(snap)}
+	cp, err := b.CreateVolume(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Parameters = map[string]string{"pool": "replicapool"}
+	if _, err := b.CreateVolume(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.imageMeta(ctx, run, cp.Location+"/"+cp.Name, "bard.pvname"); got != "shared-label" {
+		t.Fatalf("replay erased the child's own owner label equal to its parent's: %q", got)
+	}
+}
+
+func TestInheritedParentStampReadErrorFailsReplay(t *testing.T) {
+	ctx := context.Background()
+	b, run := newCloneMetaBackend()
+	params := map[string]string{"pool": "replicapool"}
+	src, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "src", CapacityBytes: 1 << 30, Instance: "east", Parameters: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s1", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: src.Location, Name: src.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid, err := b.CreateVolume(ctx, &bardplugin.CreateVolumeRequest{Name: "mid", CapacityBytes: 1 << 30, Instance: "east", Parameters: params, SourceSnapshot: snapRef(s1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := b.CreateSnapshot(ctx, &bardplugin.CreateSnapshotRequest{Name: "s2", SourceVolume: bardplugin.VolumeRef{Instance: "east", Location: mid.Location, Name: mid.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafSpec := "replicapool/" + shortName(volNamePrefix, "leaf")
+	if _, err := run.Run(ctx, "rbd", "clone", s2.Location+"/"+s2.Name, leafSpec, "--rbd-default-clone-format", "2"); err != nil {
+		t.Fatal(err)
+	}
+	b.run = failSourceGetRunner{Runner: run, spec: mid.Location + "/" + mid.Name}
+	req := &bardplugin.CreateVolumeRequest{Name: "leaf", CapacityBytes: 1 << 30, Instance: "east", Parameters: params, SourceSnapshot: snapRef(s2)}
+	if _, err := b.CreateVolume(ctx, req); err == nil || !strings.Contains(err.Error(), "transient metadata read error") {
+		t.Fatalf("inherited parent stamp read must fail closed, got %v", err)
+	}
 }
 
 // CSI lets a CO replay CreateVolume for an existing volume at any time. A replay of
