@@ -15,7 +15,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -231,6 +233,17 @@ type Backend struct {
 	// still-flattening clone must not stack another `rbd flatten`.
 	flattenMu       sync.Mutex
 	flattenInFlight map[string]bool
+
+	// localClients lists the addresses of this node's krbd clients, so the
+	// single-writer fence never blocklists the node's own shared kernel client.
+	localClients func() (map[string]bool, error)
+
+	// stageLocks serializes NodeStage/NodeUnstage per staging path inside the
+	// plugin. Core's per-volume claim is released when core gives up on a
+	// cancelled call, while the plugin handler (and its non-cancellable cleanup)
+	// keeps running, so a retry could otherwise overlap the attempt it retries.
+	stageMu    sync.Mutex
+	stageLocks map[string]*sync.Mutex
 }
 
 // defaultCloneDepthLimit matches ceph-csi's soft clone-depth limit (rbd flattens
@@ -244,7 +257,7 @@ func New(clusters map[string]ClusterConfig, keyDir, stateDir string, run Runner)
 	if run == nil {
 		run = ExecRunner{}
 	}
-	b := &Backend{clusters: clusters, keyDir: keyDir, stateDir: stateDir, run: run, snapIndex: map[string]string{}, snapNames: map[string]string{}, cloneDepthLimit: defaultCloneDepthLimit, flattenAsync: true}
+	b := &Backend{clusters: clusters, keyDir: keyDir, stateDir: stateDir, run: run, snapIndex: map[string]string{}, snapNames: map[string]string{}, cloneDepthLimit: defaultCloneDepthLimit, flattenAsync: true, localClients: krbdClientAddrs, stageLocks: map[string]*sync.Mutex{}}
 	// The KMS registry resolves a volume's passphrase through pluggable providers; it
 	// reads the master key dir, a Ceph connection, and image metadata back from this
 	// backend (which implements cephenc.Host). Lazily uses b.encKeyDir, so WithEncryption
@@ -1957,6 +1970,14 @@ func (b *Backend) deviceRecordPath(stagingPath string) string {
 	return filepath.Join(b.stateDir, hex.EncodeToString(sum[:16]))
 }
 
+func isDeviceRecordName(name string) bool {
+	if len(name) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(name)
+	return err == nil
+}
+
 // deviceRecord is what NodeStage persists per staging path. NodeUnstage uses it
 // to unmap reliably without a volume context (Device + UnmapOptions), and the
 // rbd-nbd healer uses Instance/Pool/Image/Mounter to reattach a userspace map
@@ -2044,6 +2065,7 @@ func (b *Backend) waitForDevice(ctx context.Context, dev string) error {
 }
 
 func (b *Backend) NodeStage(ctx context.Context, req *bardplugin.NodeStageRequest) error {
+	defer b.lockStaging(req.StagingPath)()
 	cc, err := b.cluster(req.Volume.Instance)
 	if err != nil {
 		return err
@@ -2068,6 +2090,12 @@ func (b *Backend) NodeStage(ctx context.Context, req *bardplugin.NodeStageReques
 		// level (blocklist) before we take the image over, so it cannot corrupt the
 		// volume after the failover. This is what makes attachRequired=false safe
 		// for ReadWriteOnce.
+		//
+		// Only a successfully returned map with a persisted, verifiable identity
+		// can be recovered. An old pre-map marker proves no ownership.
+		if err := b.recoverPendingMap(ctx, req.StagingPath, req.Volume); err != nil {
+			return err
+		}
 		if req.Exclusive {
 			if err := b.fenceStaleWatchers(ctx, cc, conn, req.Volume.Instance, spec, req.Secrets); err != nil {
 				return err
@@ -2083,13 +2111,19 @@ func (b *Backend) NodeStage(ctx context.Context, req *bardplugin.NodeStageReques
 			return mErr
 		}
 		dev = mapped
+		unmapOpts := resolveMounterOptions(req.Context[paramUnmapOptions], mounter)
+		pending, err := b.savePendingMap(req.StagingPath, req.Volume, dev, mounter)
+		if err != nil {
+			b.releaseMap(ctx, req.StagingPath, dev, mounter, unmapOpts, false)
+			return err
+		}
 		if err := b.waitForDevice(ctx, dev); err != nil {
+			b.releaseMap(ctx, req.StagingPath, dev, mounter, unmapOpts, pending)
 			return err
 		}
 		// Record it (with any unmap options) so NodeUnstage can unmap reliably even
 		// if the staging mount -- and the volume context -- are gone by the time it
 		// runs. The recorded mounter drives the unmap tool.
-		unmapOpts := resolveMounterOptions(req.Context[paramUnmapOptions], mounter)
 		rec := deviceRecord{
 			Device:       dev,
 			UnmapOptions: unmapOpts,
@@ -2108,8 +2142,10 @@ func (b *Backend) NodeStage(ctx context.Context, req *bardplugin.NodeStageReques
 			}
 		}
 		if err := b.recordDevice(req.StagingPath, rec); err != nil {
+			b.releaseMap(ctx, req.StagingPath, dev, mounter, unmapOpts, pending)
 			return err
 		}
+		b.clearMapPending(req.StagingPath)
 	}
 
 	// Layer LUKS over the mapped device for an encrypted volume (no-op
@@ -2191,6 +2227,7 @@ func (b *Backend) NodeStage(ctx context.Context, req *bardplugin.NodeStageReques
 }
 
 func (b *Backend) NodeUnstage(ctx context.Context, req *bardplugin.NodeUnstageRequest) error {
+	defer b.lockStaging(req.StagingPath)()
 	// Validate the instance, but unmap is driven by the recorded device + mounter
 	// (independent of the live cluster config), so cc itself is not needed here.
 	if _, err := b.cluster(req.Volume.Instance); err != nil {
@@ -2245,6 +2282,312 @@ func (b *Backend) deviceMapped(ctx context.Context, dev string) bool {
 	return n > 0
 }
 
+// releaseMap unmaps a device this NodeStage mapped but could not finish staging
+// (never sized, or unrecorded), so no unrecorded map -- and its rbd watcher --
+// outlives the failed call. Runs on a non-cancelled context: the request's own
+// deadline expiring is a common way to get here. A failed unmap or probe keeps
+// the ownership record for a later, identity-checked recovery.
+func (b *Backend) releaseMap(ctx context.Context, stagingPath, dev, mounter, unmapOpts string, pending bool) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	args := []string{"unmap", dev}
+	if unmapOpts != "" {
+		args = append(args, "--options", unmapOpts)
+	}
+	_, unmapErr := b.run.Run(ctx, unmapBinary(mounter), args...)
+	out, probeErr := b.run.Run(ctx, "blockdev", "--getsize64", dev)
+	size, parseErr := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	gone := mounter == mounterKRBD && krbdSysfsGone(dev)
+	released := unmapErr == nil && ((probeErr == nil && parseErr == nil && size == 0 && (mounter != mounterKRBD || gone)) ||
+		(probeErr != nil && gone))
+	if released {
+		if !pending {
+			return // never clear an earlier attempt's ownership
+		}
+		b.clearMapPending(stagingPath)
+	} else {
+		log.Printf("ceph-rbd: release map %s: unmap=%v probe=%v size=%q sysfsGone=%t (pending ownership, if present, retained)", dev, unmapErr, probeErr, out, gone)
+	}
+}
+
+// lockStaging takes the per-staging-path lock and returns its release.
+func (b *Backend) lockStaging(stagingPath string) func() {
+	b.stageMu.Lock()
+	l, ok := b.stageLocks[stagingPath]
+	if !ok {
+		l = &sync.Mutex{}
+		b.stageLocks[stagingPath] = l
+	}
+	b.stageMu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// Pending ownership is written only after map returns a device. Old empty
+// markers are deliberately ignored: they predate any proof of ownership.
+const pendingSuffix = ".pending"
+
+type pendingMap struct {
+	Volume  bardplugin.VolumeRef `json:"volume"`
+	Device  string               `json:"device"`
+	Mounter string               `json:"mounter"`
+	BootID  string               `json:"bootID"`
+	DiskSeq uint64               `json:"diskseq"`
+}
+
+func krbdDeviceID(dev string) (string, error) {
+	id := strings.TrimPrefix(dev, "/dev/rbd")
+	n, parseErr := strconv.Atoi(id)
+	if !strings.HasPrefix(dev, "/dev/rbd") || parseErr != nil || n < 0 || strconv.Itoa(n) != id {
+		return "", fmt.Errorf("invalid krbd device %s", dev)
+	}
+	return id, nil
+}
+
+// krbdSysfsGone requires both kernel views of the device to disappear. A
+// missing diskseq alone is not evidence that an unmap completed.
+func krbdSysfsGone(dev string) bool {
+	id, err := krbdDeviceID(dev)
+	if err != nil {
+		return false
+	}
+	// If sysfs itself is unavailable, an absent device entry is ambiguous.
+	if _, err := os.Stat(sysBlockDir); err != nil {
+		return false
+	}
+	if _, err := os.Stat(sysBusRbdDir); err != nil {
+		return false
+	}
+	_, classErr := os.Stat(filepath.Join(sysBlockDir, filepath.Base(dev)))
+	_, busErr := os.Stat(filepath.Join(sysBusRbdDir, id))
+	return os.IsNotExist(classErr) && os.IsNotExist(busErr)
+}
+
+// mapIdentity uses diskseq, assigned by the kernel for each gendisk, rather
+// than the reusable /dev/rbdN path or kernfs inode/ctime (which can change
+// after sysfs cache eviction). NBD devices persist across mappings and offer
+// no equivalent identity here; missing diskseq leaves recovery disabled.
+func mapIdentity(dev, mounter string) (string, uint64, error) {
+	if mounter != mounterKRBD {
+		return "", 0, fmt.Errorf("no stable map identity for %s", dev)
+	}
+	if _, err := krbdDeviceID(dev); err != nil {
+		return "", 0, err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", 0, err
+	}
+	data, err := os.ReadFile(filepath.Join(sysBlockDir, filepath.Base(dev), "diskseq"))
+	if err != nil {
+		return "", 0, err
+	}
+	diskseq, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || diskseq == 0 {
+		return "", 0, fmt.Errorf("invalid diskseq for %s: %q", dev, strings.TrimSpace(string(data)))
+	}
+	return strings.TrimSpace(string(boot)), diskseq, nil
+}
+
+func (b *Backend) savePendingMap(stagingPath string, vol bardplugin.VolumeRef, dev, mounter string) (bool, error) {
+	if b.stateDir == "" {
+		return false, nil
+	}
+	boot, diskseq, err := mapIdentity(dev, mounter)
+	if err != nil || boot == "" {
+		if err == nil {
+			err = errors.New("empty boot ID")
+		}
+		log.Printf("ceph-rbd: cannot retain map %s for recovery: %v", dev, err)
+		return false, nil // immediate cleanup still applies; no reliable retry ownership
+	}
+	if err := os.MkdirAll(b.stateDir, 0o750); err != nil {
+		return false, fmt.Errorf("ceph-rbd: pending map state dir: %w", err)
+	}
+	data, err := json.Marshal(pendingMap{Volume: vol, Device: dev, Mounter: mounter, BootID: boot, DiskSeq: diskseq})
+	if err != nil {
+		return false, err
+	}
+	path := b.deviceRecordPath(stagingPath) + pendingSuffix
+	if err := os.WriteFile(path+".new", data, 0o600); err != nil {
+		return false, fmt.Errorf("ceph-rbd: write pending map: %w", err)
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		return false, fmt.Errorf("ceph-rbd: publish pending map: %w", err)
+	}
+	return true, nil
+}
+
+func (b *Backend) clearMapPending(stagingPath string) {
+	if b.stateDir != "" {
+		_ = os.Remove(b.deviceRecordPath(stagingPath) + pendingSuffix)
+	}
+}
+
+// localMap is one entry of `rbd showmapped` JSON.
+type localMap struct {
+	Pool      string `json:"pool"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Image     string `json:"image"`
+	Snap      string `json:"snap"`
+	Device    string `json:"device"`
+}
+
+// recoverPendingMap touches only the exact returned map after confirming its
+// volume, diskseq, current mapping and absence of another record. Ambiguous
+// state is left alone, including old markers without diskseq and NBD maps.
+func (b *Backend) recoverPendingMap(ctx context.Context, stagingPath string, vol bardplugin.VolumeRef) error {
+	if b.stateDir == "" {
+		return nil
+	}
+	data, err := os.ReadFile(b.deviceRecordPath(stagingPath) + pendingSuffix)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("ceph-rbd: read pending ownership: %w", err)
+	}
+	if len(data) == 0 {
+		return nil // legacy pre-map marker
+	}
+	var p pendingMap
+	if err := json.Unmarshal(data, &p); err != nil {
+		return fmt.Errorf("ceph-rbd: parse pending ownership: %w", err)
+	}
+	if p.Volume != vol || p.Mounter != mounterKRBD || p.BootID == "" || p.DiskSeq == 0 || p.Device == "" {
+		return nil
+	}
+	boot, diskseq, err := mapIdentity(p.Device, p.Mounter)
+	if err != nil || boot != p.BootID || diskseq != p.DiskSeq {
+		return nil
+	}
+	owned, err := b.recordedDevices()
+	if err != nil {
+		return fmt.Errorf("ceph-rbd: inspect device records: %w", err)
+	}
+	if owned[p.Device] || b.deviceInUse(ctx, p.Device) {
+		return nil
+	}
+	out, err := b.run.Run(ctx, "rbd", "showmapped", "--format", "json")
+	if err != nil {
+		return fmt.Errorf("ceph-rbd: inspect pending map: %w", err)
+	}
+	var maps []localMap
+	if err := json.Unmarshal([]byte(out), &maps); err != nil {
+		return fmt.Errorf("ceph-rbd: parse pending map listing: %w", err)
+	}
+	for _, m := range maps {
+		if m.Device != p.Device {
+			continue
+		}
+		if m.Name != vol.Name || locator(m.Pool, m.Namespace) != vol.Location || (m.Snap != "" && m.Snap != "-") {
+			return nil
+		}
+		// Recheck immediately before the unmap in case the device was replaced.
+		boot, diskseq, err = mapIdentity(p.Device, p.Mounter)
+		if err != nil || boot != p.BootID || diskseq != p.DiskSeq {
+			return nil
+		}
+		if _, err := b.run.Run(ctx, "rbd", "unmap", p.Device); err != nil {
+			return fmt.Errorf("ceph-rbd: unmap pending map %s: %w", p.Device, err)
+		}
+		log.Printf("ceph-rbd: unmapped pending krbd map %s of %s/%s", p.Device, vol.Location, vol.Name)
+		b.clearMapPending(stagingPath)
+		return nil
+	}
+	return nil
+}
+
+// deviceInUse reports whether dev is mounted or held open by a stacked device
+// (e.g. a dm-crypt mapper). Any doubt counts as in use.
+func (b *Backend) deviceInUse(ctx context.Context, dev string) bool {
+	out, err := b.run.Run(ctx, "findmnt", "-n", "-o", "TARGET", "--source", dev)
+	if strings.TrimSpace(out) != "" || (err != nil && !isFindmntNoMatch(err)) {
+		return true
+	}
+	holders, err := os.ReadDir(filepath.Join(sysBlockDir, filepath.Base(dev), "holders"))
+	return len(holders) > 0 || (err != nil && !os.IsNotExist(err))
+}
+
+// isFindmntNoMatch: findmnt exits 1 with no output when nothing matches.
+func isFindmntNoMatch(err error) bool {
+	var ee *exec.ExitError
+	return errors.As(err, &ee) && ee.ExitCode() == 1
+}
+
+// sysBlockDir is where a block device's holders are listed (var for tests).
+var sysBlockDir = "/sys/class/block"
+
+// recordedDevices returns every device a staging record names; an unreadable
+// record makes ownership ambiguous and must prevent recovery.
+func (b *Backend) recordedDevices() (map[string]bool, error) {
+	owned := map[string]bool{}
+	if b.stateDir == "" {
+		return owned, nil
+	}
+	entries, err := os.ReadDir(b.stateDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !isDeviceRecordName(e.Name()) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(b.stateDir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		var rec deviceRecord
+		if json.Unmarshal(data, &rec) != nil || rec.Device == "" {
+			rec.Device = strings.TrimSpace(string(data)) // legacy bare-path record
+		}
+		if !strings.HasPrefix(rec.Device, "/dev/") {
+			return nil, fmt.Errorf("invalid device record %s", e.Name())
+		}
+		owned[rec.Device] = true
+	}
+	return owned, nil
+}
+
+// sysBusRbdDir lists the node's krbd devices (var for tests).
+var sysBusRbdDir = "/sys/bus/rbd/devices"
+
+// krbdClientAddrs returns the address of every krbd client on this node, read
+// from each mapped device's client_addr ("ip:0/nonce", the form `rbd status`
+// reports a watcher in). krbd shares one client per (cluster, user, options)
+// across all of a node's maps, so these are exactly the watchers whose blocklist
+// would cut off the node's own I/O. An unreadable or empty client_addr on a
+// still-present device fails the fence closed; only a disappeared device is
+// skipped.
+func krbdClientAddrs() (map[string]bool, error) {
+	addrs := map[string]bool{}
+	entries, err := os.ReadDir(sysBusRbdDir)
+	if os.IsNotExist(err) {
+		return addrs, nil // rbd module not loaded: no krbd clients
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(sysBusRbdDir, e.Name(), "client_addr"))
+		if err != nil {
+			if _, statErr := os.Stat(filepath.Join(sysBusRbdDir, e.Name())); os.IsNotExist(statErr) {
+				continue // device disappeared during enumeration
+			} else if statErr != nil {
+				return nil, statErr
+			}
+			return nil, fmt.Errorf("read client_addr for krbd device %s: %w", e.Name(), err)
+		}
+		a := strings.TrimSpace(string(data))
+		if a == "" {
+			return nil, fmt.Errorf("empty client_addr for krbd device %s", e.Name())
+		}
+		addrs[a] = true
+	}
+	return addrs, nil
+}
+
 // fenceStaleWatchers blocklists every client currently watching spec, so a stale
 // writer on a previous node cannot reach the OSDs after this node takes the
 // exclusive volume over. `osd blocklist add` fences at the OSD level, which (un-
@@ -2253,9 +2596,13 @@ func (b *Backend) deviceMapped(ctx context.Context, dev string) bool {
 // (Ceph default 1h), so no un-blocklist is required when the old node is gone;
 // the scoped cephx user's `profile rbd` grants blocklist-add but not -rm anyway.
 //
-// Only called on a fresh map of an exclusive volume, so any watcher seen is
-// foreign by construction (the same node's idempotent re-stage reuses its
-// recorded device and never reaches this path).
+// Only called on a fresh map of an exclusive volume. A watcher that IS one of
+// this node's krbd clients (exact ip:0/nonce) is skipped: it can only be a
+// leftover map of ours, and krbd shares that client across every volume the node
+// has mapped for the user, so blocklisting it would cut off the node's own I/O.
+// Matching the full address, not just the IP, keeps a foreign writer that merely
+// shares an address with this node (NAT, a floating VIP) fenced; a leftover
+// rbd-nbd map of ours is its own per-process client, so fencing it is harmless.
 func (b *Backend) fenceStaleWatchers(ctx context.Context, cc ClusterConfig, conn []string, instance, spec string, secrets map[string]string) error {
 	out, err := b.run.Run(ctx, "rbd", appendArgs(conn, "status", spec, "--format", "json")...)
 	if err != nil {
@@ -2272,6 +2619,12 @@ func (b *Backend) fenceStaleWatchers(ctx context.Context, cc ClusterConfig, conn
 	if len(st.Watchers) == 0 {
 		return nil
 	}
+	local, err := b.localClients()
+	if err != nil {
+		// Without our own clients we cannot tell our watcher from a foreign one;
+		// retry rather than risk fencing this node or skipping a stale writer.
+		return fmt.Errorf("ceph-rbd: list local krbd clients to fence %s: %w", spec, err)
+	}
 	// Blocklisting goes through the Python `ceph` CLI (needs a conf), unlike rbd.
 	// The request secrets ride along so a CSI-secret-only deployment can fence.
 	cephConn, cleanup, err := b.cephCLIConn(cc, instance, secrets)
@@ -2281,6 +2634,10 @@ func (b *Backend) fenceStaleWatchers(ctx context.Context, cc ClusterConfig, conn
 	defer cleanup()
 	for _, w := range st.Watchers {
 		if w.Address == "" {
+			continue
+		}
+		if local[w.Address] {
+			log.Printf("ceph-rbd: not fencing %s on %s: it is this node's own krbd client", w.Address, spec)
 			continue
 		}
 		// Fail the stage if a watcher cannot be fenced: better to retry than to

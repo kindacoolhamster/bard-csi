@@ -662,6 +662,33 @@ leaves the StatefulSet running as the standing workload.
   a node with a staged RWO volume + force-failing the volume over makes the new
   node's NodeStage `ceph osd blocklist add` the stale watcher (it shows up in
   `osd blocklist ls`) before taking over. See the k3s tier section.
+  **The fence skips the node's OWN krbd client -- by exact `ip:0/nonce`**
+  (live-proven on archimedes 2026-10-29), read from
+  `/sys/bus/rbd/devices/*/client_addr` (same format `rbd status` prints). A
+  leftover map of ours (map succeeded, device never sized / record failed /
+  crash) used to be blocklisted on the retry, and since krbd shares one client
+  per (cluster,user) per node, that self-fenced EVERY volume the node had mapped
+  for the user (`map failed: (108) Cannot send after transport endpoint
+  shutdown`). NOT an IP match: a foreign writer sharing this node's IP (NAT, a
+  VIP) must still be fenced (review finding). Every still-present krbd device
+  must yield a readable nonempty `client_addr`; a missing value fails the
+  fence closed. A failed post-map step unmaps on a non-cancelled ctx. Only
+  after a successful map does NodeStage persist `.pending` ownership of the
+  returned krbd map (boot ID + per-gendisk `diskseq` from
+  `/sys/class/block/rbdN/diskseq`, Linux 5.15+; sysfs inode/ctime is not stable
+  across cache eviction). A retry
+  recovers that exact map only when its identity, instance, image and device
+  listing still agree and it is neither recorded nor visibly in use; a bare
+  pre-map marker proves nothing. Successful unmap followed by a failing
+  `blockdev` probe clears ownership only when krbd sysfs shows the device
+  disappeared; any ambiguous result retains it. On older kernels without
+  `diskseq`, or for rbd-nbd (no reliable per-map identity here), a map whose
+  immediate cleanup fails is left alone for manual inspection. The same
+  applies if a crash interrupts the
+  short map-return-to-record window or ownership cannot be read; otherwise a
+  legacy raw-block bind (invisible to findmnt --source) could be unmapped.
+  NodeStage/NodeUnstage are serialized per staging path inside the plugin
+  (core's claim is released when it gives up on a cancelled call).
 - **NFS + kind co-located:** kind exhausts the default `fs.inotify.max_user_instances=128`,
   which starves the host NFS server's `nfsdcld`/`mountd` and makes **NFSv4 mounts
   hang** (host loopback *and* from pods). Fix: `sysctl -w fs.inotify.max_user_instances=8192`

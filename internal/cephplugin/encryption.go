@@ -451,7 +451,7 @@ func (b *Backend) findStagedDevice(vol bardplugin.VolumeRef) (deviceRecord, bool
 		return deviceRecord{}, false
 	}
 	for _, e := range entries {
-		if e.IsDir() {
+		if !isDeviceRecordName(e.Name()) {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(b.stateDir, e.Name()))
