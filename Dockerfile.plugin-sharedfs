@@ -1,0 +1,18 @@
+# Both planes use the same existing shared POSIX filesystem at the same path.
+# UID 0 is required so a mode-0700, root-owned storage root remains private;
+# only the node container needs privilege for bind mounts.
+ARG RUNTIME_BASE=debian:bookworm-slim
+FROM golang:1.26 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/bard-plugin-sharedfs ./cmd/bard-plugin-sharedfs
+COPY internal/bindmount ./internal/bindmount
+COPY internal/sharedfsplugin ./internal/sharedfsplugin
+COPY pkg/bardplugin ./pkg/bardplugin
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -ldflags "-X main.version=${VERSION}" -o /out/bard-plugin-sharedfs ./cmd/bard-plugin-sharedfs
+
+FROM ${RUNTIME_BASE}
+COPY --from=build /out/bard-plugin-sharedfs /usr/local/bin/bard-plugin-sharedfs
+USER 0
+ENTRYPOINT ["/usr/local/bin/bard-plugin-sharedfs"]

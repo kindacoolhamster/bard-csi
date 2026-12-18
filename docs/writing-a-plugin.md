@@ -82,11 +82,14 @@ Message schemas are defined in
   whatever that instance means (an NFS server, a cluster, …) via its own config.
 - **Capabilities** in `/info` tell Bard how to treat your volumes (block vs
   file, node-local, snapshots, expand). Implement only what you advertise.
-- **Node-local storage.** Set `nodeLocal: true` only when the volume lives
-  on one node. Bard now enforces this existing flag during volume creation
-  and capability validation: it rejects all multi-node modes and, when
-  `blockDevice` is false, raw block requests. Older cores did not enforce
-  these restrictions. Check third-party plugins before upgrading. Dispatch
+- **Filesystem-only and node-local storage.** `blockDevice: false` declares a
+  filesystem-only backend. Core rejects raw block in both `CreateVolume` and
+  `ValidateVolumeCapabilities` for every such backend, including shared
+  filesystems. `nodeLocal: true` additionally rejects every multi-node access
+  mode and should be set only when a volume lives on one node. This uses
+  existing contract fields and is wire-compatible with older plugins, but
+  older cores did not enforce either restriction; check third-party plugin
+  assumptions when upgrading. Dispatch
   still selects a zone, not a host; ensure only the storage node serves it.
 
 ## Contract version & compatibility promise
@@ -204,4 +207,6 @@ backends:
 and a StorageClass selecting it (`parameters.backend: my-storage`). No CSI secret
 params are needed — your plugin resolves its own credentials/config.
 
-See [`deploy/examples/nfs/`](../deploy/examples/nfs/) for a full sidecar example.
+See [`deploy/examples/nfs/`](../deploy/examples/nfs/) for a full sidecar example,
+or [`deploy/examples/sharedfs/`](../deploy/examples/sharedfs/) for a
+single-instance plugin over an existing shared filesystem.

@@ -1,0 +1,43 @@
+# Every controller and eligible node must already have the SAME shared POSIX
+# filesystem mounted at this exact, private host path. Kubernetes must not
+# create the directory.
+image:
+  tag: dev
+
+plugins:
+  sharedfs:
+    enabled: true
+    image:
+      repository: ghcr.io/kindacoolhamster/bard-plugin-sharedfs
+      tag: dev
+    socket: sharedfs.sock
+    backendClusters:
+      - name: sharedfs-example
+        instance: sharedfs-example
+        zone: sharedfs
+        default: true
+    controller:
+      enabled: true
+      privileged: false
+      args: ["--instance=sharedfs-example", "--root=/var/lib/bard-sharedfs"]
+      volumes:
+        - name: data
+          mountPath: /var/lib/bard-sharedfs
+          hostPath: { path: /var/lib/bard-sharedfs, type: Directory }
+    node:
+      enabled: true
+      privileged: true
+      kubeletDir: true
+      args: ["--instance=sharedfs-example", "--root=/var/lib/bard-sharedfs"]
+      volumes:
+        - name: data
+          mountPath: /var/lib/bard-sharedfs
+          hostPath: { path: /var/lib/bard-sharedfs, type: Directory }
+
+storageClasses:
+  - name: bard-sharedfs
+    backend: sharedfs
+    parameters:
+      csi.storage.k8s.io/fstype: sharedfs
+    allowVolumeExpansion: false
+    volumeBindingMode: WaitForFirstConsumer

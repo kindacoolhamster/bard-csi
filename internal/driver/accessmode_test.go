@@ -23,8 +23,8 @@ func blockCap(m csi.VolumeCapability_AccessMode_Mode) *csi.VolumeCapability {
 }
 
 // A block-device backend (RBD) may serve a multi-node mode only as raw block; a
-// shared-filesystem backend (cephfs/nfs) may serve it as a filesystem. Single-node
-// modes are always fine.
+// shared-filesystem backend (cephfs/nfs) may serve it as a filesystem. Raw block
+// is only valid on a block-device backend.
 func TestAccessModeSupported(t *testing.T) {
 	const (
 		rwo = csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
@@ -47,6 +47,7 @@ func TestAccessModeSupported(t *testing.T) {
 		{"rwx raw block on block backend", blockCap(rwx), block, true},
 		{"rwx filesystem on shared-fs backend", mountCap(rwx), shared, true},
 		{"rwo filesystem on shared-fs backend", mountCap(rwo), shared, true},
+		{"raw block on shared-fs backend", blockCap(rwo), shared, false},
 		{"rwo on local filesystem", mountCap(rwo), local, true},
 		{"raw block on local filesystem", blockCap(rwo), local, false},
 		{"rwx on local filesystem", mountCap(rwx), local, false},
