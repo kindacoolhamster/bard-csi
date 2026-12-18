@@ -33,6 +33,7 @@ func TestAccessModeSupported(t *testing.T) {
 	)
 	block := backend.Capabilities{BlockDevice: true} // rbd-like
 	shared := backend.Capabilities{}                 // cephfs/nfs-like
+	local := backend.Capabilities{NodeLocal: true}
 
 	cases := []struct {
 		name string
@@ -46,6 +47,10 @@ func TestAccessModeSupported(t *testing.T) {
 		{"rwx raw block on block backend", blockCap(rwx), block, true},
 		{"rwx filesystem on shared-fs backend", mountCap(rwx), shared, true},
 		{"rwo filesystem on shared-fs backend", mountCap(rwo), shared, true},
+		{"rwo on local filesystem", mountCap(rwo), local, true},
+		{"raw block on local filesystem", blockCap(rwo), local, false},
+		{"rwx on local filesystem", mountCap(rwx), local, false},
+		{"rox on local filesystem", mountCap(rox), local, false},
 	}
 	for _, c := range cases {
 		if got := accessModeSupported(c.cap, c.caps); got != c.want {

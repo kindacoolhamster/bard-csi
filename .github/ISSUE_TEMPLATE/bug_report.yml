@@ -37,6 +37,7 @@ body:
         - nfs
         - lvm
         - iscsi
+        - btrfs
         - custom plugin
         - not backend-specific
     validations:

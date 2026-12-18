@@ -90,9 +90,7 @@ func (s *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	caps := be.Capabilities()
 	for _, c := range req.GetVolumeCapabilities() {
 		if !accessModeSupported(c, caps) {
-			return nil, status.Errorf(codes.InvalidArgument,
-				"backend %q cannot serve access mode %s for a filesystem volume (multi-node requires volumeMode: Block)",
-				res.Backend, c.GetAccessMode().GetMode())
+			return nil, status.Error(codes.InvalidArgument, unsupportedAccess(res.Backend, c, caps))
 		}
 	}
 
@@ -283,8 +281,7 @@ func (s *controllerServer) ValidateVolumeCapabilities(_ context.Context, req *cs
 			// Leaving Confirmed unset (with a message) is how CSI reports that the
 			// driver does NOT support the requested capability set.
 			return &csi.ValidateVolumeCapabilitiesResponse{
-				Message: fmt.Sprintf("backend %q cannot serve access mode %s for a filesystem volume (multi-node requires volumeMode: Block)",
-					h.Backend, c.GetAccessMode().GetMode()),
+				Message: unsupportedAccess(h.Backend, c, caps),
 			}, nil
 		}
 	}
@@ -295,18 +292,32 @@ func (s *controllerServer) ValidateVolumeCapabilities(_ context.Context, req *cs
 	}, nil
 }
 
+func unsupportedAccess(name string, c *csi.VolumeCapability, caps backend.Capabilities) string {
+	if caps.NodeLocal {
+		if c.GetBlock() != nil && !caps.BlockDevice {
+			return fmt.Sprintf("node-local backend %q only supports filesystem volumes", name)
+		}
+		return fmt.Sprintf("node-local backend %q cannot serve multi-node access mode %s", name, c.GetAccessMode().GetMode())
+	}
+	return fmt.Sprintf("backend %q cannot serve access mode %s for a filesystem volume (multi-node requires volumeMode: Block)",
+		name, c.GetAccessMode().GetMode())
+}
+
 // accessModeSupported reports whether a backend can honor a volume capability's
-// access mode. A multi-node mode (RWX/ROX) is safe for a raw block volume on any
+// access mode. A multi-node mode (RWX/ROX) is safe for a raw block volume on a shared
 // backend, and for a backend that is itself a shared filesystem (cephfs/nfs,
 // BlockDevice=false), but NOT for a filesystem on a block-device backend: a single
 // rbd image cannot back a shared cross-node mount -- each node's filesystem would
-// corrupt the others. Single-node modes are always supported.
+// corrupt the others. Node-local volumes cannot serve any multi-node mode.
 func accessModeSupported(c *csi.VolumeCapability, caps backend.Capabilities) bool {
+	if caps.NodeLocal && c.GetBlock() != nil && !caps.BlockDevice {
+		return false
+	}
 	switch c.GetAccessMode().GetMode() {
 	case csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
 		csi.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER,
 		csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER:
-		return c.GetBlock() != nil || !caps.BlockDevice
+		return !caps.NodeLocal && (c.GetBlock() != nil || !caps.BlockDevice)
 	default:
 		return true
 	}

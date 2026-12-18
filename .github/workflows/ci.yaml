@@ -44,6 +44,9 @@ jobs:
       - name: lint + template the chart
         run: |
           helm lint charts/bard-csi
+          out=$(helm template bard charts/bard-csi -f deploy/examples/btrfs/values.yaml)
+          test "$(grep -c 'name: btrfs-plugin$' <<<"$out")" -eq 2 || { echo "expected Btrfs sidecars on both planes"; exit 1; }
+          grep -q 'csi.storage.k8s.io/fstype: btrfs' <<<"$out" || { echo "Btrfs class must override the default filesystem"; exit 1; }
           # ceph-rbd profile: render WITH an instance and assert the sidecar and
           # BackendCluster actually appear. `enabled` alone emits no plugin
           # container, ConfigMap or BackendCluster at all (the profile keys off a

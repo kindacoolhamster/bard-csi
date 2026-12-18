@@ -3,7 +3,7 @@ name: bard-csi
 description: |
   Bard CSI — a multi-backend Kubernetes CSI driver whose headline feature is one
   StorageClass provisioning across multiple backend instances/zones. Backends are
-  out-of-tree plugins (Ceph RBD, CephFS, NFS, LVM, iSCSI, or your own in any
+  out-of-tree plugins (Ceph RBD, CephFS, NFS, LVM, iSCSI, Btrfs, or your own in any
   language) that run as sidecars alongside the backend-agnostic core.
 
   This chart deploys the driver runtime: core (controller + node), the CSI

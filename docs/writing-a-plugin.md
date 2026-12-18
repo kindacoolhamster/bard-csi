@@ -82,6 +82,12 @@ Message schemas are defined in
   whatever that instance means (an NFS server, a cluster, …) via its own config.
 - **Capabilities** in `/info` tell Bard how to treat your volumes (block vs
   file, node-local, snapshots, expand). Implement only what you advertise.
+- **Node-local storage.** Set `nodeLocal: true` only when the volume lives
+  on one node. Bard now enforces this existing flag during volume creation
+  and capability validation: it rejects all multi-node modes and, when
+  `blockDevice` is false, raw block requests. Older cores did not enforce
+  these restrictions. Check third-party plugins before upgrading. Dispatch
+  still selects a zone, not a host; ensure only the storage node serves it.
 
 ## Contract version & compatibility promise
 

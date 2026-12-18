@@ -39,6 +39,7 @@ jobs:
           - { image: bard-plugin-cephfs,      dockerfile: Dockerfile.plugin-cephfs }
           - { image: bard-plugin-nfs,         dockerfile: Dockerfile.plugin-nfs }
           - { image: bard-plugin-lvm,         dockerfile: Dockerfile.plugin-lvm }
+          - { image: bard-plugin-btrfs,       dockerfile: Dockerfile.plugin-btrfs }
           - { image: bard-plugin-iscsi,       dockerfile: Dockerfile.plugin-iscsi }
           - { image: bard-plugin-localpath,   dockerfile: Dockerfile.plugin-localpath }
     steps:
