@@ -43,8 +43,8 @@ type Capabilities struct {
 	// control-plane operation (e.g. cloud-disk attach). Ceph RBD maps on the
 	// node itself, so this is false.
 	RequiresControllerPublish bool
-	// NodeLocal is true for backends whose volumes live on a single node (e.g.
-	// LVM). Such volumes are topology-pinned to their creating node.
+	// NodeLocal excludes multi-node access modes. Dispatch pins to a zone,
+	// so the deployment must ensure only the storage node serves that zone.
 	NodeLocal bool
 	// BlockDevice is true when the backend exposes a raw block device that the
 	// node layer must format and mount (rbd, iscsi, cloud disk). File backends

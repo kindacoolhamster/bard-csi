@@ -5,7 +5,7 @@ Feature inventory for bard-csi and the backends it ships. See the root
 
 ## Backend maturity
 
-Bard ships six backends, and they are **not equally proven**. The feature list
+Bard ships seven backends, and they are **not equally proven**. The feature list
 below is the union across all of them; this table says how much weight each one
 will actually carry. Pre-1.0, no backend carries a compatibility guarantee —
 these tiers describe *evidence*, not warranty.
@@ -17,6 +17,7 @@ these tiers describe *evidence*, not warranty.
 | **CephFS** | Beta | native profile | RWX, subvolumes, shallow read-only volumes, MDS pinning. Encrypted volumes cannot be cloned or restored from a snapshot. |
 | **NFS** | Experimental | examples only | Provision/mount/snapshot against an existing export. Functional and unit-tested; comparatively little live proving. |
 | **LVM** | Experimental | examples only | Shared-VG only — the controller drives `lvcreate`, so the VG must be reachable from it. True node-local LVM is [not yet](#not-yet) built. |
+| **[Btrfs](deploy/examples/btrfs/)** | Experimental | example values | Single-node filesystem PVCs, referenced-byte quotas, online growth, native read-only snapshots and writable clones. Tested on loopback both directly and through single-node k3s. |
 | **localpath** | Reference | examples only | A stdlib-only **Python** plugin proving the contract is language-agnostic. A teaching example — not intended for production. |
 
 What the tiers mean:

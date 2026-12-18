@@ -1,0 +1,17 @@
+# Both planes use the same host Btrfs directory. The plugin never formats it.
+ARG RUNTIME_BASE=debian:bookworm-slim
+FROM golang:1.26 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/bard-plugin-btrfs ./cmd/bard-plugin-btrfs
+COPY internal/btrfsplugin ./internal/btrfsplugin
+COPY pkg/bardplugin ./pkg/bardplugin
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -ldflags "-X main.version=${VERSION}" -o /out/bard-plugin-btrfs ./cmd/bard-plugin-btrfs
+
+FROM ${RUNTIME_BASE}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends btrfs-progs \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/bard-plugin-btrfs /usr/local/bin/bard-plugin-btrfs
+ENTRYPOINT ["/usr/local/bin/bard-plugin-btrfs"]

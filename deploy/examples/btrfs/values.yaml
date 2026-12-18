@@ -1,0 +1,46 @@
+# Single-node cluster only. Set zone to the node's topology.kubernetes.io/zone.
+# Both containers must see the SAME existing, private Btrfs directory.
+image:
+  tag: dev
+
+plugins:
+  btrfs:
+    enabled: true
+    image:
+      repository: ghcr.io/kindacoolhamster/bard-plugin-btrfs
+      tag: dev
+    socket: btrfs.sock
+    backendClusters:
+      - name: local-btrfs
+        instance: local
+        zone: local
+        default: true
+    controller:
+      enabled: true
+      privileged: true
+      args: ["--instance=local"]
+      volumes:
+        - name: data
+          mountPath: /var/lib/bard-btrfs
+          hostPath: { path: /var/lib/bard-btrfs, type: Directory }
+    node:
+      enabled: true
+      privileged: true
+      kubeletDir: true
+      args: ["--instance=local"]
+      volumes:
+        - name: data
+          mountPath: /var/lib/bard-btrfs
+          hostPath: { path: /var/lib/bard-btrfs, type: Directory }
+
+storageClasses:
+  - name: bard-btrfs
+    backend: btrfs
+    parameters:
+      csi.storage.k8s.io/fstype: btrfs
+    allowVolumeExpansion: true
+    volumeBindingMode: WaitForFirstConsumer
+
+volumeSnapshotClasses:
+  - name: bard-btrfs-snapshot
+    deletionPolicy: Delete
